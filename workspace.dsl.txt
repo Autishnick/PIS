@@ -1,0 +1,181 @@
+workspace "SignVision" "Модель C4 інтерактивного програмного тренажера розпізнавання жестової мови" {
+
+  !impliedRelationships false
+
+  model {
+    // Особи - основні актори ЛР № 6
+    user = person "Користувач (Учень, Викладач)" "Вивчає жестову мову на вправах або аналізує статистику успішності учнів"
+    methodist = person "Методист" "Наповнює каталог новими еталонними вправами та налаштовує пороги розпізнавання"
+    admin = person "Адміністратор" "Керує правами доступу, призначає ролі та адмініструє каталог вправ"
+
+    // Зовнішні системи - ЛР № 1 та ЛР № 6
+    sso = softwareSystem "Служба автентифікації (Supabase Auth)" "Перевіряє облікові дані користувачів та видає токени доступу" "External"
+    storage = softwareSystem "Хмарне сховище (Supabase Storage)" "Зберігає та віддає еталонні відеофайли жестових вправ" "External"
+    mail = softwareSystem "Сервіс електронних розсилок (Resend)" "Надсилає користувачам та викладачам звіти й сповіщення про результати навчання" "External"
+
+    sv = softwareSystem "SignVision" "Інтерактивний тренажер розпізнавання жестової мови на базі комп'ютерного зору" {
+      web = container "Веб-застосунок" "Інтерфейс для всіх ролей, захоплення відео з вебкамери та розпізнавання жестів у реальному часі (UC-04, UC-05)" "TypeScript, React, MediaPipe" "Browser"
+      api = container "SignVision API" "Серверна бізнес-логіка прецедентів, валідація результатів, авторизація запитів" "Python, FastAPI" {
+        group "Шар представлення" {
+          authFilter = component "Фільтр автентифікації" "Перевіряє JWT-токен та роль користувача (UC-01, QR-03)" "FastAPI dependency, PyJWT"
+          exerciseCtl = component "Контролер вправ" "Приймає запити перегляду, фільтрації та створення вправ (UC-02, UC-03, UC-07)" "FastAPI router"
+          trainingCtl = component "Контролер тренувань і статистики" "Приймає результати спроб та запити аналітики (UC-04, UC-06)" "FastAPI router"
+          userCtl = component "Контролер користувачів" "Приймає запити керування ролями та профілями (UC-08)" "FastAPI router"
+        }
+        group "Шар застосунку й домену" {
+          exerciseMgr = component "Керування вправами" "Сценарії вибору, фільтрації та створення еталонних вправ (UC-02, UC-03, UC-07)" "Python-модуль"
+          trainingSvc = component "Сервіс тренувань і аналітики" "Оцінювання спроб, збереження результатів та агрегація статистики (UC-04, UC-06)" "Python-модуль"
+          userMgr = component "Керування користувачами" "Перевірка прав та призначення ролей користувачам (UC-08)" "Python-модуль"
+        }
+        group "Шар інфраструктури" {
+          repos = component "Репозиторії MySQL" "Реалізують ІРепозиторійВправ, ІРепозиторійКористувачів та репозиторій спроб (патерн Repository)" "SQLAlchemy"
+          storageAdapter = component "Адаптер хмарного сховища" "Реалізує ІХмарнеСховище для завантаження еталонних відео (патерн Adapter)" "Python, httpx"
+          eventAdapter = component "Адаптер подій розсилки" "Публікує події завершення тренування у чергу сповіщень (патерн Adapter)" "Python, redis-py"
+        }
+      }
+      db = container "База даних signvision" "Зберігає користувачів, профілі викладачів, вправи, пороги, шкали та спроби тренувань" "MySQL 8" "Database"
+      queue = container "Черга подій" "Буферизує події завершення тренування для асинхронної розсилки звітів" "Redis Streams" "Queue"
+      worker = container "Обробник сповіщень" "Читає події з черги та формує електронні листи з повторними спробами" "Python (фоновий процес)"
+    }
+
+    // Рівень 1 - системний контекст (без технологій)
+    user -> sv "Виконує навчальні вправи та переглядає статистику успішності"
+    methodist -> sv "Додає еталонні вправи та налаштовує параметри розпізнавання"
+    admin -> sv "Призначає ролі користувачам та адмініструє каталог вправ"
+    sv -> sso "Перевіряє облікові дані користувачів"
+    sv -> storage "Завантажує та отримує еталонні відеофайли вправ"
+    sv -> mail "Надсилає звіти й сповіщення про результати тренувань"
+    mail -> user "Доставляє електронні листи зі звітами"
+
+    // Рівень 2 - контейнери
+    user -> web "Виконує вправи перед вебкамерою та переглядає статистику" "HTTPS"
+    methodist -> web "Створює еталонні вправи в каталозі" "HTTPS"
+    admin -> web "Керує ролями та вправами" "HTTPS"
+    web -> sso "Перенаправляє на вхід та отримує JWT-токен" "OIDC/HTTPS"
+    web -> storage "Завантажує еталонне відео для перегляду" "HTTPS"
+    web -> api "Викликає REST API із токеном доступу" "JSON/HTTPS"
+    api -> sso "Отримує публічні ключі перевірки токенів" "OIDC/HTTPS (JWKS)"
+    api -> storage "Завантажує новий відеофайл еталонної вправи" "HTTPS"
+    api -> db "Читає й записує дані сутностей" "SQL/TCP"
+    api -> queue "Публікує подію завершення спроби" "Redis" "Async"
+    worker -> queue "Отримує події з черги" "Redis" "Async"
+    worker -> mail "Надсилає лист зі звітом" "JSON/HTTPS"
+
+    // Рівень 3 - компоненти SignVision API
+    web -> authFilter "Надсилає HTTP-запити з JWT-токеном" "JSON/HTTPS"
+    authFilter -> sso "Отримує ключі перевірки підпису" "OIDC/HTTPS (JWKS)"
+    authFilter -> exerciseCtl "Передає запит щодо вправ"
+    authFilter -> trainingCtl "Передає запит щодо спроб і статистики"
+    authFilter -> userCtl "Передає запит адміністратора"
+    exerciseCtl -> exerciseMgr "Викликає"
+    trainingCtl -> trainingSvc "Викликає"
+    userCtl -> userMgr "Викликає"
+    exerciseMgr -> storageAdapter "Завантажує відеофайл вправи"
+    exerciseMgr -> repos "Зберігає та читає вправи"
+    trainingSvc -> repos "Зберігає спроби та читає статистику"
+    trainingSvc -> eventAdapter "Передає подію для розсилки" "" "Async"
+    userMgr -> repos "Читає та оновлює користувачів і профілі"
+    storageAdapter -> storage "Передає відеофайл у бакет" "HTTPS"
+    repos -> db "Виконує SQL-запити" "SQL/TCP"
+    eventAdapter -> queue "Публікує подію" "Redis" "Async"
+
+    // Рівень розгортання - Production
+    prod = deploymentEnvironment "Production" {
+      deploymentNode "Пристрій користувача" "" "ПК або ноутбук із вебкамерою, браузер" {
+        webInst = containerInstance web
+      }
+      deploymentNode "Хмарна платформа застосунків" "" "Linux VPS, Ubuntu 24.04 LTS, Docker Engine" {
+        proxy = infrastructureNode "Зворотний проксі" "Термінація TLS, роздача SPA та маршрутизація /api" "Nginx"
+        apiInst = containerInstance api
+        queueInst = containerInstance queue
+        workerInst = containerInstance worker
+      }
+      deploymentNode "Керований сервер бази даних" "" "Ubuntu 24.04 LTS" {
+        deploymentNode "СКБД" "" "MySQL 8" {
+          dbInst = containerInstance db
+        }
+      }
+    }
+    webInst -> proxy "Завантажує SPA та надсилає запити до API" "HTTPS, порт 443"
+    proxy -> apiInst "Проксіює API-запити" "HTTP, порт 8000"
+  }
+
+  views {
+    systemContext sv "Context" "Діаграма системного контексту SignVision" {
+      include *
+      autoLayout lr
+    }
+
+    container sv "Containers" "Діаграма контейнерів SignVision" {
+      include *
+      exclude relationship==mail->user
+      autoLayout tb
+    }
+
+    component api "Components" "Діаграма компонентів контейнера SignVision API" {
+      include *
+      exclude relationship==web->sso
+      exclude relationship==web->storage
+      autoLayout tb
+    }
+
+    dynamic sv "UC07" "Динамічна діаграма UC-07 «Додати еталонну вправу»" {
+      methodist -> web "Заповнює форму нової вправи та обирає відеофайл"
+      web -> api "Надсилає дані вправи, пороги та відеофайл із токеном"
+      api -> sso "Перевіряє токен і роль методиста"
+      api -> storage "Завантажує еталонний відеофайл у бакет"
+      api -> db "Перевіряє профіль автора в таблиці teacher_profiles"
+      api -> db "Зберігає вправу, поріг і шкалу (exercises, recognition_thresholds, evaluation_scales)"
+      autoLayout lr
+    }
+
+    deployment sv prod "Deployment" "Діаграма розгортання, середовище Production" {
+      include *
+      exclude relationship==webInst->apiInst
+      autoLayout lr
+    }
+
+    styles {
+      element "Element" {
+        color #ffffff
+      }
+      element "Person" {
+        shape Person
+        background #08427b
+      }
+      element "Software System" {
+        background #438dd5
+      }
+      element "External" {
+        background #8b8b8b
+      }
+      element "Container" {
+        background #438dd5
+      }
+      element "Browser" {
+        shape WebBrowser
+      }
+      element "Database" {
+        shape Cylinder
+      }
+      element "Queue" {
+        shape Pipe
+      }
+      element "Component" {
+        background #b7d6f4
+        color #000000
+      }
+      element "Infrastructure Node" {
+        background #e5e5e5
+        color #000000
+      }
+      relationship "Relationship" {
+        style dashed
+      }
+      relationship "Async" {
+        style dotted
+      }
+    }
+  }
+
+}
